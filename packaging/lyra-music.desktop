@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lyra Music
+Comment=Local music player
+Comment[zh_TW]=本機音樂播放器
+Exec=lyra-music
+Icon=lyra-music
+Categories=AudioVideo;Audio;Player;
+Terminal=false
+StartupWMClass=lyra-music

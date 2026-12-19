@@ -9,13 +9,15 @@
 - 音訊解碼、檔案遞迴掃描、SQLite 讀寫這些都是 CPU/IO 密集操作，Rust 的效能接近 C/C++，但有編譯期記憶體安全保證，不會出現 use-after-free、buffer overflow 等問題。
 - Gapless playback（預先解碼下一首曲目）這類需要精確控制記憶體和時序的功能，Rust 的 ownership 模型非常適合。
 
-## 3. Tauri 2 的原生搭配
+## 3. 介面也是 Rust
 
-Tauri 的後端就是 Rust，選擇 Rust 是自然的搭配。相比 Electron（用 Node.js），Tauri + Rust 的優勢是：
+0.2 起介面用 [GPUI Kit](https://github.com/longbridge/gpui-kit)，整個程式是單一 Rust 行程：
 
-- **打包體積小很多** — 不用捆綁 Chromium
-- **記憶體佔用低** — 對音樂播放器這種長時間運行的應用很重要
-- 前後端透過 43 個 Tauri commands 做 IPC，型別安全且序列化高效
+- **沒有 WebView，也沒有 JavaScript 執行環境** — 不用捆綁或依賴瀏覽器引擎
+- **沒有 IPC** — 介面直接呼叫後端的函式，資料不用序列化來回傳
+- 播放佇列、選取、排序這些邏輯和後端用同一套型別、同一套測試（`cargo test`）
+
+0.1.x 是 Tauri 2 + Svelte 5（Rust 後端 + WebView 前端），留在 `tauri` 分支。
 
 ## 4. 豐富的生態系統剛好覆蓋需求
 
@@ -23,13 +25,13 @@ Tauri 的後端就是 Rust，選擇 Rust 是自然的搭配。相比 Electron（
 
 | Crate | 用途 |
 |-------|------|
-| `rodio 0.22` | 音訊解碼與播放 |
+| `rodio 0.23` | 音訊解碼與播放 |
 | `lofty 0.25` | 讀寫 ID3/Vorbis/MP4 標籤與封面圖 |
 | `rusqlite 0.39` (bundled) | SQLite，連 C library 都直接編譯進去 |
-| `notify 8` | 檔案系統監視，即時偵測資料夾變化 |
+| `notify 9` | 檔案系統監視，即時偵測資料夾變化 |
 | `walkdir 2.5` | 遞迴掃描目錄 |
 | `trash 5` | 跨平台送進垃圾桶 |
-| `serde` / `serde_json` | 序列化/反序列化，IPC 資料傳遞 |
+| `serde` / `serde_json` | 序列化/反序列化（設定檔、LRCLIB 回應） |
 | `thiserror 2` | 錯誤型別定義 |
 | `base64 0.22` | 封面圖 Base64 編碼 |
 
@@ -37,7 +39,7 @@ Tauri 的後端就是 Rust，選擇 Rust 是自然的搭配。相比 Electron（
 
 ## 5. 跨平台潛力
 
-雖然目前定位是 Linux 桌面播放器，但因為所有依賴都是純 Rust 或 bundled，要移植到 macOS/Windows 基本上只需要重新編譯，不用處理各平台的音訊框架差異。
+目前只支援 Linux：系統匣（ksni）與媒體控制（MPRIS）是 Linux 專用的。音訊、資料庫、元資料這些相依都是純 Rust 或 bundled，GPUI 本身也支援 macOS 與 Windows，但那兩個平台沒有驗證過，也還缺對應的系統匣實作。
 
 ## 總結
 
