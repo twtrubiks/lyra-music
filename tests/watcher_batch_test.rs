@@ -299,3 +299,92 @@ fn batch_keeps_the_tracks_of_an_unmounted_folder() {
     assert!(removed.is_empty());
     assert_eq!(track_id(&db, &a), Some(id));
 }
+
+/// Regression: on a library that is its own mount point the trash is inside
+/// the watched tree, so trashing is a rename within it. The file must leave
+/// the library — not be repointed at, or imported from, the trash.
+#[test]
+fn batch_treats_a_move_to_the_trash_as_a_removal() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+    let trash = music_dir.path().join(".Trash-1000").join("files");
+    std::fs::create_dir_all(&trash).unwrap();
+
+    // Trashed from a file manager: the row is still there.
+    let a = common::create_test_wav(music_dir.path(), "a.wav");
+    process_event_batch(&[create_event(&a)], &db, data_dir.path());
+    let id = track_id(&db, &a).unwrap();
+    let trashed_a = trash.join("a.wav");
+    std::fs::rename(&a, &trashed_a).unwrap();
+    let (changed, removed) = process_event_batch(
+        &[
+            rename_half(RenameMode::From, &a),
+            rename_half(RenameMode::To, &trashed_a),
+            rename_both(&a, &trashed_a),
+        ],
+        &db,
+        data_dir.path(),
+    );
+    assert!(changed);
+    assert_eq!(removed, vec![id]);
+    assert!(track_id(&db, &trashed_a).is_none());
+
+    // Trashed from the app: the row is already gone when the event arrives.
+    let b = common::create_test_wav(music_dir.path(), "b.wav");
+    let trashed_b = trash.join("b.wav");
+    std::fs::rename(&b, &trashed_b).unwrap();
+    let (_, removed) = process_event_batch(
+        &[
+            rename_half(RenameMode::To, &trashed_b),
+            rename_both(&b, &trashed_b),
+        ],
+        &db,
+        data_dir.path(),
+    );
+    assert!(removed.is_empty());
+    assert!(track_id(&db, &trashed_b).is_none());
+}
+
+#[test]
+fn batch_treats_a_folder_moved_to_the_trash_as_a_removal_and_back_as_new() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+    let trash = music_dir.path().join(".Trash-1000").join("files");
+    std::fs::create_dir_all(&trash).unwrap();
+
+    let album = music_dir.path().join("Album");
+    std::fs::create_dir(&album).unwrap();
+    let a = common::create_test_wav(&album, "a.wav");
+    process_event_batch(&[create_event(&a)], &db, data_dir.path());
+    let id = track_id(&db, &a).unwrap();
+
+    let trashed = trash.join("Album");
+    std::fs::rename(&album, &trashed).unwrap();
+    let (_, removed) = process_event_batch(
+        &[
+            rename_half(RenameMode::From, &album),
+            rename_half(RenameMode::To, &trashed),
+            rename_both(&album, &trashed),
+        ],
+        &db,
+        data_dir.path(),
+    );
+    assert_eq!(removed, vec![id]);
+    assert!(track_id(&db, &trashed.join("a.wav")).is_none());
+
+    // Restored from the trash: it is in the library again.
+    std::fs::rename(&trashed, &album).unwrap();
+    let (changed, _) = process_event_batch(
+        &[
+            rename_half(RenameMode::From, &trashed),
+            rename_half(RenameMode::To, &album),
+            rename_both(&trashed, &album),
+        ],
+        &db,
+        data_dir.path(),
+    );
+    assert!(changed);
+    assert!(track_id(&db, &a).is_some());
+}

@@ -293,6 +293,8 @@ fn classify_path_event(kind: EventKind, path: &Path) -> PathAction {
     }
     let is_audio = folder_scanner::is_supported_audio_file(path_str);
     match path_state(path) {
+        // What lands in the trash was deleted; it is never imported.
+        PathState::Dir | PathState::File if folder_scanner::is_in_trash(path) => PathAction::Ignore,
         PathState::Dir if appeared(kind) => PathAction::ImportDir,
         // A Remove for a file that exists was deleted and recreated (or
         // atomically replaced) within the debounce window — the matching
@@ -589,6 +591,12 @@ fn apply_rename_events(
         let (Some(from_str), Some(to_str)) = (from.to_str(), to.to_str()) else {
             continue;
         };
+
+        // Moved to a trash inside the tree: a deletion, not a rename. The
+        // old path is gone, so the removal pass drops the rows.
+        if folder_scanner::is_in_trash(to) {
+            continue;
+        }
 
         if to.is_dir() {
             match library_repo::update_track_paths_by_prefix(conn, from_str, to_str) {

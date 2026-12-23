@@ -14,11 +14,31 @@ pub fn is_supported_audio_file(file_path: &str) -> bool {
         .is_some_and(|ext| SUPPORTED_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
 }
 
+/// Whether `path` is a trash directory or lies inside one. What is in the
+/// trash was deleted by the user: it is not part of the library, even when
+/// the trash sits inside a library folder — which it does when the folder
+/// is its own mount point (`$topdir/.Trash-$uid` or `$topdir/.Trash/$uid`
+/// in the freedesktop.org trash specification), or is the home directory
+/// (`~/.local/share/Trash`).
+pub fn is_in_trash(path: &Path) -> bool {
+    path.ancestors().any(is_trash_dir)
+}
+
+fn is_trash_dir(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name == ".Trash"
+        || name.starts_with(".Trash-")
+        || (name == "Trash" && dir.parent().is_some_and(|p| p.ends_with(".local/share")))
+}
+
 /// Recursively collect supported audio files under `folder_path`, following
 /// symlinks. A directory reachable through more than one path is scanned
 /// only the first time it is met — but the visited set lives in this call
 /// alone, so two separate scans (e.g. a folder and a symlink to it added as
 /// two library sources) still yield the same files under different paths.
+/// Trash directories are skipped (see `is_in_trash`).
 pub fn scan_folder(folder_path: &str) -> Result<Vec<String>, AppError> {
     let root = Path::new(folder_path);
     if !root.is_dir() {
@@ -41,6 +61,13 @@ pub fn scan_folder(folder_path: &str) -> Result<Vec<String>, AppError> {
         };
 
         let path = entry.path();
+
+        // Checked on entries below the root only: a root the user picked is
+        // scanned whatever it is called.
+        if entry.depth() > 0 && path.is_dir() && is_trash_dir(path) {
+            walker.skip_current_dir();
+            continue;
+        }
 
         if path.is_dir() {
             match path.canonicalize() {

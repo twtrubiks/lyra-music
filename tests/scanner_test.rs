@@ -76,3 +76,55 @@ fn test_scan_case_insensitive_extensions() {
     let result = folder_scanner::scan_folder(dir.path().to_str().unwrap()).unwrap();
     assert_eq!(result.len(), 2);
 }
+
+/// A library on its own mount point (external drive, /mnt/music) has the
+/// trash inside it: `.Trash-<uid>/files/`. Files in there were deleted by
+/// the user and must not come back into the library.
+#[test]
+fn test_scan_folder_skips_trash_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("kept.mp3"), b"x").unwrap();
+    for trash in [".Trash-1000", ".Trash"] {
+        let files = dir.path().join(trash).join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("deleted.mp3"), b"x").unwrap();
+    }
+    // Only the trash is skipped, not every hidden folder.
+    let hidden = dir.path().join(".hidden");
+    std::fs::create_dir(&hidden).unwrap();
+    std::fs::write(hidden.join("also_kept.mp3"), b"x").unwrap();
+
+    let mut result = folder_scanner::scan_folder(dir.path().to_str().unwrap()).unwrap();
+    result.sort();
+
+    let expected = vec![
+        hidden.join("also_kept.mp3").to_str().unwrap().to_string(),
+        dir.path().join("kept.mp3").to_str().unwrap().to_string(),
+    ];
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn test_is_in_trash() {
+    use std::path::Path;
+    for inside in [
+        "/mnt/music/.Trash-1000/files/a.mp3",
+        "/mnt/music/.Trash-1000",
+        "/mnt/music/.Trash/1000/files/Album/a.mp3",
+        "/home/me/.local/share/Trash/files/a.mp3",
+    ] {
+        assert!(folder_scanner::is_in_trash(Path::new(inside)), "{inside}");
+    }
+    for outside in [
+        "/mnt/music/a.mp3",
+        "/mnt/music/Trash/a.mp3",
+        "/mnt/music/.Trashcan/a.mp3",
+        "/mnt/music/share/Trash/a.mp3",
+        "/mnt/music/White Trash/a.mp3",
+    ] {
+        assert!(
+            !folder_scanner::is_in_trash(Path::new(outside)),
+            "{outside}"
+        );
+    }
+}
