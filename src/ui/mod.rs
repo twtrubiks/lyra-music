@@ -360,6 +360,13 @@ impl MainView {
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The page is hidden in Mini mode and covered by the lyrics panel:
+        // focusing its search box would send every key to a field nobody
+        // can see, shortcuts included.
+        let model = self.model.read(cx);
+        if model.mini_mode() || model.show_lyrics() {
+            return;
+        }
         match &self.page {
             Page::Tracks(page) => page.update(cx, |page, cx| page.focus_search(window, cx)),
             Page::Artists(page) => page.update(cx, |page, cx| page.focus_search(window, cx)),

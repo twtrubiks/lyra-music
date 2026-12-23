@@ -481,6 +481,10 @@ impl TrackPage {
                 self.scroll_to_focused();
                 true
             }
+            // In a playlist these keys are about its tracks while the list
+            // has the focus. They cannot be moved during a search; letting
+            // the key through would move the playlist itself in the sidebar.
+            ("up" | "down", true, true) if self.playlist_id().is_some() => true,
             ("down", false, shift) => {
                 self.selection = if shift {
                     extend_selection_down(&self.selection, &self.ids)
@@ -884,7 +888,12 @@ impl TrackPage {
         // One shared payload for every selected row: dragging any of them
         // carries the whole selection.
         let selected_ids: Rc<[i64]> = selected_in_order(&self.ids, &self.selection).into();
-        let selected_label: SharedString = format!("{} tracks", selected_ids.len()).into();
+        let selected_label: SharedString = trp(
+            cx,
+            "common.trackCount",
+            &[("count", selected_ids.len().to_string())],
+        )
+        .into();
         let tracks = Rc::clone(&self.shown);
 
         range
@@ -969,7 +978,11 @@ impl TrackPage {
         } else {
             (tr(cx, "library.empty"), Some(tr(cx, "library.emptyHint")))
         };
+        // Keeps the list's focus handle in the window when the last track
+        // goes: a focused handle that is not drawn swallows every key, the
+        // global shortcuts included.
         v_flex()
+            .track_focus(&self.focus)
             .flex_1()
             .items_center()
             .justify_center()
