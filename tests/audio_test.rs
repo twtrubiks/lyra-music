@@ -899,3 +899,32 @@ fn test_player_without_device_opens_stream_on_first_load() {
     player.load_and_play(a.to_str().unwrap(), 1.0).unwrap();
     assert!(player.is_playing());
 }
+
+/// Regression: once the sink has moved on to the queued track, a seek that
+/// arrives before the polling thread reported the transition was computed
+/// from the previous track's position (holding → at the end of a song). It
+/// must not be applied to the new track, which would start mid-song or — if
+/// shorter — end at once.
+#[test]
+#[cfg_attr(not(feature = "audio-tests"), ignore)]
+fn test_seek_meant_for_previous_track_is_ignored_once_next_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav1 = common::create_test_wav(dir.path(), "stale1.wav"); // 0.1s
+    let wav2 = common::create_test_wav_with_samples(dir.path(), "stale2.wav", 44100 * 4);
+
+    let mut player = AudioPlayer::new().expect("need audio device");
+    player.load_and_play(wav1.to_str().unwrap(), 0.1).unwrap();
+    player.set_current_track_id(Some(1));
+    player.queue_next(wav2.to_str().unwrap(), 2, 4.0).unwrap();
+
+    // The first track is over; the transition has not been reported yet.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    player.try_seek(3.0).unwrap();
+
+    assert!(player.check_gapless_transition());
+    let pos = player.get_pos();
+    assert!(
+        pos < 1.5,
+        "the new track should still be near its start, got {pos}"
+    );
+}

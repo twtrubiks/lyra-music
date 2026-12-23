@@ -176,6 +176,14 @@ impl AudioPlayer {
     pub fn try_seek(&mut self, secs: f64) -> Result<(), AppError> {
         let target = std::time::Duration::from_secs_f64(secs);
 
+        // The sink is already playing the queued track, but the polling
+        // thread has not reported the transition yet: the caller worked this
+        // position out for the track before it. Applied here it would land
+        // in the new track.
+        if self.gapless_queued && self.queued_next_started() {
+            return Ok(());
+        }
+
         // Try native seek first
         if let Some(ref sink) = self.sink
             && sink.try_seek(target).is_ok()
