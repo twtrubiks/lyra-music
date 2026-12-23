@@ -86,3 +86,33 @@ fn batch_removes_deleted_files() {
     assert_eq!(removed, vec![id]);
     assert!(track_id(&db, &a).is_none());
 }
+
+/// Regression: a file that cannot be reached right now (permissions pulled,
+/// I/O error) is not a deleted file. Removing its row would throw away the
+/// play count and playlist membership for something still on disk.
+#[cfg(unix)]
+#[test]
+fn batch_keeps_tracks_that_are_unreadable_but_not_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let music_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+
+    let a = common::create_test_wav(music_dir.path(), "a.wav");
+    process_event_batch(&[create_event(&a)], &db, data_dir.path());
+    let id = track_id(&db, &a).expect("imported");
+
+    std::fs::set_permissions(music_dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreachable = std::fs::metadata(&a).is_err();
+    let (_, removed) =
+        process_event_batch(&[modify_event(&a), remove_event(&a)], &db, data_dir.path());
+    std::fs::set_permissions(music_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // root ignores directory permissions, so there is nothing to test there.
+    if !unreachable {
+        return;
+    }
+    assert!(removed.is_empty());
+    assert_eq!(track_id(&db, &a), Some(id));
+}

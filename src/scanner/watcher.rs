@@ -235,6 +235,39 @@ enum PathAction {
     Import,
     Remove,
     Ignore,
+    /// The path could not be examined; nothing is known about it.
+    Unreadable,
+}
+
+/// What is at a path right now.
+#[derive(Debug, PartialEq, Eq)]
+enum PathState {
+    File,
+    Dir,
+    /// Neither a file nor a directory (socket, device, ...).
+    Other,
+    Missing,
+    /// The path could not be examined (permission denied, I/O error). It may
+    /// well still be there, so it must never be treated as deleted.
+    Unreadable,
+}
+
+fn path_state(path: &Path) -> PathState {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => PathState::File,
+        Ok(meta) if meta.is_dir() => PathState::Dir,
+        Ok(_) => PathState::Other,
+        // NotADirectory: a parent was replaced by a file, so the path is gone.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            PathState::Missing
+        }
+        Err(_) => PathState::Unreadable,
+    }
 }
 
 /// Decide what to do with one event path. Events are debounced for two
@@ -248,30 +281,22 @@ fn classify_path_event(kind: EventKind, path: &Path) -> PathAction {
     if !folder_scanner::is_supported_audio_file(path_str) {
         return PathAction::Ignore;
     }
-    match kind {
-        EventKind::Create(_) | EventKind::Modify(_) => {
-            if path.is_file() {
-                PathAction::Import
-            } else if path.exists() {
-                PathAction::Ignore
-            } else {
-                // File moved/trashed: Modify(Name) fires but
-                // file no longer exists — treat as removal.
-                PathAction::Remove
-            }
-        }
-        EventKind::Remove(_) => {
-            if path.exists() {
-                // Deleted and recreated (or atomically replaced) within the
-                // debounce window — the matching Create/Modify event handles
-                // the re-import; deleting here would drop play counts and
-                // playlist membership.
-                PathAction::Ignore
-            } else {
-                PathAction::Remove
-            }
-        }
-        _ => PathAction::Ignore,
+    if !matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        return PathAction::Ignore;
+    }
+    match path_state(path) {
+        PathState::Unreadable => PathAction::Unreadable,
+        // File moved/trashed/deleted: the row goes.
+        PathState::Missing => PathAction::Remove,
+        // A Remove for a file that exists was deleted and recreated (or
+        // atomically replaced) within the debounce window — the matching
+        // Create/Modify event handles the re-import; deleting here would
+        // drop play counts and playlist membership.
+        PathState::File if !matches!(kind, EventKind::Remove(_)) => PathAction::Import,
+        PathState::File | PathState::Dir | PathState::Other => PathAction::Ignore,
     }
 }
 
@@ -283,6 +308,7 @@ fn collect_batch_actions(events: &[notify::Event]) -> (Vec<String>, Vec<String>)
     let mut import_paths: Vec<String> = Vec::new();
     let mut import_seen: HashSet<&str> = HashSet::new();
     let mut remove_paths: Vec<String> = Vec::new();
+    let mut unreadable: Vec<&str> = Vec::new();
     for event in events {
         for path in &event.paths {
             let Some(path_str) = path.to_str() else {
@@ -295,9 +321,17 @@ fn collect_batch_actions(events: &[notify::Event]) -> (Vec<String>, Vec<String>)
                     }
                 }
                 PathAction::Remove => remove_paths.push(path_str.to_string()),
+                PathAction::Unreadable => unreadable.push(path_str),
                 PathAction::Ignore => {}
             }
         }
+    }
+    // One line per batch: `chmod -R` on a large folder reports every file.
+    if let Some(first) = unreadable.first() {
+        log::warn!(
+            "watcher: {} path(s) could not be examined and were left as they are (first: {first})",
+            unreadable.len()
+        );
     }
     (import_paths, remove_paths)
 }
