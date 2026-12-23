@@ -114,3 +114,35 @@ fn test_update_track_paths_by_prefix_treats_wildcards_literally() {
         Some(lookalike_id)
     );
 }
+
+#[test]
+fn test_delete_tracks_by_prefix_removes_children_only() {
+    let conn = common::create_test_db();
+    let mut inside = common::create_test_track(1);
+    inside.file_path = "/music/a_b/01.mp3".to_string();
+    inside.cover_art_path = Some("/covers/1.jpg".to_string());
+    let inside_id = library_repo::insert_track(&conn, &inside).unwrap();
+    let mut nested = common::create_test_track(2);
+    nested.file_path = "/music/a_b/disc2/02.mp3".to_string();
+    let nested_id = library_repo::insert_track(&conn, &nested).unwrap();
+    // Neither a sibling sharing the prefix string nor a `_` wildcard
+    // lookalike may be touched.
+    let mut sibling = common::create_test_track(3);
+    sibling.file_path = "/music/a_b2/03.mp3".to_string();
+    library_repo::insert_track(&conn, &sibling).unwrap();
+    let mut lookalike = common::create_test_track(4);
+    lookalike.file_path = "/music/axb/04.mp3".to_string();
+    library_repo::insert_track(&conn, &lookalike).unwrap();
+
+    let mut deleted = library_repo::delete_tracks_by_prefix(&conn, "/music/a_b").unwrap();
+    deleted.sort();
+
+    assert_eq!(
+        deleted,
+        vec![
+            (inside_id, Some("/covers/1.jpg".to_string())),
+            (nested_id, None)
+        ]
+    );
+    assert_eq!(library_repo::get_all_tracks(&conn).unwrap().len(), 2);
+}

@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::Connection;
 
@@ -234,6 +234,10 @@ where
 enum PathAction {
     Import,
     Remove,
+    /// A directory appeared: import the audio files in it.
+    ImportDir,
+    /// A path that may have been a directory is gone: remove what was in it.
+    RemoveDir,
     Ignore,
     /// The path could not be examined; nothing is known about it.
     Unreadable,
@@ -274,53 +278,117 @@ fn path_state(path: &Path) -> PathState {
 /// seconds, so the filesystem may have changed since the event fired —
 /// always re-check the path's current state instead of trusting the event
 /// kind alone (e.g. atomic saves emit Remove for a path that still exists).
+///
+/// Directories matter too: moving one into or out of the watched tree is a
+/// single event for the directory, with none for the files in it.
 fn classify_path_event(kind: EventKind, path: &Path) -> PathAction {
     let Some(path_str) = path.to_str() else {
         return PathAction::Ignore;
     };
-    if !folder_scanner::is_supported_audio_file(path_str) {
-        return PathAction::Ignore;
-    }
     if !matches!(
         kind,
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
     ) {
         return PathAction::Ignore;
     }
+    let is_audio = folder_scanner::is_supported_audio_file(path_str);
     match path_state(path) {
-        PathState::Unreadable => PathAction::Unreadable,
-        // File moved/trashed/deleted: the row goes.
-        PathState::Missing => PathAction::Remove,
+        PathState::Dir if appeared(kind) => PathAction::ImportDir,
         // A Remove for a file that exists was deleted and recreated (or
         // atomically replaced) within the debounce window — the matching
         // Create/Modify event handles the re-import; deleting here would
         // drop play counts and playlist membership.
-        PathState::File if !matches!(kind, EventKind::Remove(_)) => PathAction::Import,
-        PathState::File | PathState::Dir | PathState::Other => PathAction::Ignore,
+        PathState::File if is_audio && !matches!(kind, EventKind::Remove(_)) => PathAction::Import,
+        // File moved/trashed/deleted: the row goes.
+        PathState::Missing if is_audio => PathAction::Remove,
+        PathState::Missing if maybe_dir_vanished(kind) => PathAction::RemoveDir,
+        PathState::Unreadable if is_audio => PathAction::Unreadable,
+        _ => PathAction::Ignore,
     }
 }
 
-/// Classify a batch's paths into import and remove lists. Pure filesystem
-/// checks — no DB access. Imports are deduped: a new file fires Create plus
-/// several Modify events within one batch, and each duplicate would cost a
-/// full metadata parse.
-fn collect_batch_actions(events: &[notify::Event]) -> (Vec<String>, Vec<String>) {
-    let mut import_paths: Vec<String> = Vec::new();
-    let mut import_seen: HashSet<&str> = HashSet::new();
-    let mut remove_paths: Vec<String> = Vec::new();
+/// Whether `kind` reports a path that was not there before: created, or
+/// renamed into place.
+fn appeared(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+    )
+}
+
+/// Whether `kind`, for a path that is gone, may be about a directory. A
+/// rename does not say what was renamed; a removal does unless the backend
+/// could not tell.
+fn maybe_dir_vanished(kind: EventKind) -> bool {
+    match kind {
+        EventKind::Modify(ModifyKind::Name(_)) => true,
+        EventKind::Remove(kind) => kind != RemoveKind::File,
+        _ => false,
+    }
+}
+
+/// What one batch of events asks for, from filesystem checks alone.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BatchActions {
+    import_paths: Vec<String>,
+    remove_paths: Vec<String>,
+    /// Directories to scan for audio files.
+    import_dirs: Vec<String>,
+    /// Directories whose tracks are to be removed.
+    remove_dirs: Vec<String>,
+}
+
+/// Classify a batch's paths. Pure filesystem checks — no DB access. Imports
+/// are deduped: a new file fires Create plus several Modify events within
+/// one batch, and each duplicate would cost a full metadata parse.
+fn collect_batch_actions(events: &[notify::Event]) -> BatchActions {
+    let mut actions = BatchActions::default();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut unreadable: Vec<&str> = Vec::new();
-    for event in events {
+    let unmounted: Vec<&Path> = events
+        .iter()
+        .filter(|event| is_unmount(event))
+        .flat_map(|event| event.paths.iter().map(PathBuf::as_path))
+        .collect();
+    // A directory renamed inside the tree keeps its rows; whether it needs a
+    // scan is decided in `apply_rename_events`. inotify reports the rename
+    // as From, To and Both, so the new name shows up in two events.
+    let renamed_to: HashSet<&Path> = events
+        .iter()
+        .filter(|event| is_rename_both(event))
+        .filter_map(|event| event.paths.get(1).map(PathBuf::as_path))
+        .collect();
+    for event in events.iter().filter(|event| !is_unmount(event)) {
         for path in &event.paths {
             let Some(path_str) = path.to_str() else {
                 continue;
             };
-            match classify_path_event(event.kind, path) {
+            let action = classify_path_event(event.kind, path);
+            // A path on a filesystem that was just unmounted is out of
+            // reach, not deleted: its tracks are back when it is mounted
+            // again.
+            if matches!(action, PathAction::Remove | PathAction::RemoveDir)
+                && unmounted.iter().any(|dir| path.starts_with(dir))
+            {
+                continue;
+            }
+            match action {
                 PathAction::Import => {
-                    if import_seen.insert(path_str) {
-                        import_paths.push(path_str.to_string());
+                    if seen.insert(path_str) {
+                        actions.import_paths.push(path_str.to_string());
                     }
                 }
-                PathAction::Remove => remove_paths.push(path_str.to_string()),
+                PathAction::ImportDir => {
+                    if !renamed_to.contains(path.as_path()) && seen.insert(path_str) {
+                        actions.import_dirs.push(path_str.to_string());
+                    }
+                }
+                PathAction::Remove => actions.remove_paths.push(path_str.to_string()),
+                PathAction::RemoveDir => {
+                    if seen.insert(path_str) {
+                        actions.remove_dirs.push(path_str.to_string());
+                    }
+                }
                 PathAction::Unreadable => unreadable.push(path_str),
                 PathAction::Ignore => {}
             }
@@ -333,7 +401,40 @@ fn collect_batch_actions(events: &[notify::Event]) -> (Vec<String>, Vec<String>)
             unreadable.len()
         );
     }
-    (import_paths, remove_paths)
+    actions
+}
+
+/// notify's inotify backend reports an unmounted filesystem as a removal of
+/// every watched directory on it, told apart only by this note.
+fn is_unmount(event: &notify::Event) -> bool {
+    event.info() == Some("unmount")
+}
+
+fn is_rename_both(event: &notify::Event) -> bool {
+    event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+}
+
+/// Audio files under `dirs` that are not in `already` yet. A directory
+/// inside another one of `dirs` is covered by that one's scan and skipped.
+fn scan_new_dirs(dirs: &[String], already: &[String]) -> Vec<String> {
+    let seen: HashSet<&str> = already.iter().map(String::as_str).collect();
+    let mut found: Vec<String> = Vec::new();
+    for dir in dirs {
+        let nested = dirs
+            .iter()
+            .any(|other| other != dir && Path::new(dir).starts_with(other));
+        if nested {
+            continue;
+        }
+        match folder_scanner::scan_folder(dir) {
+            Ok(files) => found.extend(files),
+            Err(e) => log::warn!("watcher: failed to scan {dir}: {e}"),
+        }
+    }
+    found.retain(|file| !seen.contains(file.as_str()));
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// Process one debounced batch of filesystem events. Returns whether the
@@ -349,65 +450,73 @@ pub fn process_event_batch(
     db: &Arc<Mutex<Connection>>,
     app_data_dir: &Path,
 ) -> (bool, Vec<i64>) {
-    let mut removed_track_ids: Vec<i64> = Vec::new();
-
     let events = pair_split_renames(events);
-    let (import_paths, remove_paths) = collect_batch_actions(&events);
+    let mut actions = collect_batch_actions(&events);
 
     // Renames and removals are pure DB work — one short lock for both.
     // Renames first: once the row is repointed, the stray From/To events
     // from the same rename are harmless — Remove misses the old path and
     // Import upserts the new one via ON CONFLICT.
-    let mut stale_cover_paths: Vec<String> = Vec::new();
+    let mut removed = Removed::default();
     let mut changed = {
         let conn = db.lock_recover();
-        let mut changed = apply_rename_events(
-            &conn,
-            &events,
-            &mut removed_track_ids,
-            &mut stale_cover_paths,
-        );
-        for path_str in &remove_paths {
-            remove_track(
-                &conn,
-                path_str,
-                &mut removed_track_ids,
-                &mut stale_cover_paths,
-            );
-            changed = true;
+        let renamed = apply_rename_events(&conn, &events, &mut removed);
+        actions.import_dirs.extend(renamed.dirs_to_scan);
+        for path_str in &actions.remove_paths {
+            remove_track(&conn, path_str, &mut removed);
         }
-        changed
+        for dir in &actions.remove_dirs {
+            remove_tracks_under(&conn, dir, &mut removed);
+        }
+        renamed.changed || !actions.remove_paths.is_empty() || !removed.track_ids.is_empty()
     };
 
     // Cached covers of removed rows are deleted with the lock released.
-    for cover_path in &stale_cover_paths {
+    for cover_path in &removed.cover_paths {
         reader::remove_cover_art_file(cover_path);
     }
 
+    // Heavy file I/O runs without the DB lock; import_audio_files locks
+    // briefly per chunk to insert and logs failed files itself.
+    let mut import_paths = actions.import_paths;
+    let scanned = scan_new_dirs(&actions.import_dirs, &import_paths);
+    import_paths.extend(scanned);
     if !import_paths.is_empty() {
-        // Heavy file I/O runs without the DB lock; import_audio_files locks
-        // briefly per chunk to insert and logs failed files itself.
         let result = import_audio_files(db, app_data_dir, &import_paths);
         changed |= !result.tracks.is_empty();
     }
 
-    (changed, removed_track_ids)
+    (changed, removed.track_ids)
 }
 
-/// Delete the row for `path_str` (DB only). Its cached cover path is
-/// collected in `stale_cover_paths` for the caller to delete once the DB
-/// lock is released.
-fn remove_track(
-    conn: &Connection,
-    path_str: &str,
-    removed_track_ids: &mut Vec<i64>,
-    stale_cover_paths: &mut Vec<String>,
-) {
+/// Rows deleted while a batch is processed: their ids, and their cached
+/// cover paths for the caller to delete once the DB lock is released.
+#[derive(Default)]
+struct Removed {
+    track_ids: Vec<i64>,
+    cover_paths: Vec<String>,
+}
+
+/// Delete the row for `path_str` (DB only).
+fn remove_track(conn: &Connection, path_str: &str, removed: &mut Removed) {
     if let Ok(Some(track_id)) = library_repo::get_track_id_by_path(conn, path_str) {
         if let Ok(Some(cover_path)) = library_repo::delete_track_by_path(conn, path_str) {
-            stale_cover_paths.push(cover_path);
+            removed.cover_paths.push(cover_path);
         }
-        removed_track_ids.push(track_id);
+        removed.track_ids.push(track_id);
+    }
+}
+
+/// Delete the rows of every track under the directory `dir` (DB only).
+fn remove_tracks_under(conn: &Connection, dir: &str, removed: &mut Removed) {
+    match library_repo::delete_tracks_by_prefix(conn, dir) {
+        Ok(rows) => {
+            for (track_id, cover_path) in rows {
+                removed.track_ids.push(track_id);
+                removed.cover_paths.extend(cover_path);
+            }
+        }
+        Err(e) => log::warn!("watcher: failed to remove the tracks under {dir}: {e}"),
     }
 }
 
@@ -469,18 +578,11 @@ fn is_split_half(event: &notify::Event, mode: RenameMode) -> bool {
 fn apply_rename_events(
     conn: &Connection,
     events: &[notify::Event],
-    removed_track_ids: &mut Vec<i64>,
-    stale_cover_paths: &mut Vec<String>,
-) -> bool {
-    let mut changed = false;
+    removed: &mut Removed,
+) -> RenameOutcome {
+    let mut outcome = RenameOutcome::default();
 
-    for event in events {
-        if !matches!(
-            event.kind,
-            EventKind::Modify(ModifyKind::Name(RenameMode::Both))
-        ) {
-            continue;
-        }
+    for event in events.iter().filter(|event| is_rename_both(event)) {
         let [from, to] = event.paths.as_slice() else {
             continue;
         };
@@ -490,8 +592,10 @@ fn apply_rename_events(
 
         if to.is_dir() {
             match library_repo::update_track_paths_by_prefix(conn, from_str, to_str) {
-                Ok(n) if n > 0 => changed = true,
-                Ok(_) => {}
+                Ok(n) if n > 0 => outcome.changed = true,
+                // Nothing under the old name was in the library: the files
+                // may never have been reported, so look at what is there.
+                Ok(_) => outcome.dirs_to_scan.push(to_str.to_string()),
                 Err(e) => {
                     log::warn!("watcher: failed to rename folder {from_str}: {e}");
                 }
@@ -503,9 +607,9 @@ fn apply_rename_events(
                 // The move may have overwritten a different tracked file
                 // at the destination — drop that stale row first so the
                 // path UPDATE below doesn't hit the UNIQUE constraint.
-                remove_track(conn, to_str, removed_track_ids, stale_cover_paths);
+                remove_track(conn, to_str, removed);
                 match library_repo::update_track_path(conn, from_str, to_str) {
-                    Ok(_) => changed = true,
+                    Ok(_) => outcome.changed = true,
                     Err(e) => {
                         log::warn!("watcher: failed to rename {from_str}: {e}");
                     }
@@ -514,7 +618,15 @@ fn apply_rename_events(
         }
     }
 
-    changed
+    outcome
+}
+
+/// What `apply_rename_events` did.
+#[derive(Default)]
+struct RenameOutcome {
+    changed: bool,
+    /// Renamed directories none of whose files were in the library.
+    dirs_to_scan: Vec<String>,
 }
 
 #[cfg(test)]
@@ -687,10 +799,46 @@ mod tests {
             notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone()),
         ];
 
-        let (imports, removes) = collect_batch_actions(&events);
+        let actions = collect_batch_actions(&events);
 
-        assert_eq!(imports, vec![path.to_str().unwrap().to_string()]);
-        assert!(removes.is_empty());
+        assert_eq!(
+            actions,
+            BatchActions {
+                import_paths: vec![path.to_str().unwrap().to_string()],
+                ..BatchActions::default()
+            }
+        );
+    }
+
+    /// inotify reports a rename inside the tree three times: From, To and
+    /// Both. The rows of a renamed folder are repointed, so the To half must
+    /// not have every file in it parsed again.
+    #[test]
+    fn collect_batch_actions_does_not_scan_a_folder_renamed_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Old");
+        let new = dir.path().join("New");
+        std::fs::create_dir(&new).unwrap();
+        let half = |mode, path: &Path| {
+            notify::Event::new(EventKind::Modify(ModifyKind::Name(mode)))
+                .add_path(path.to_path_buf())
+                .set_tracker(1)
+        };
+        let events = [
+            half(RenameMode::From, &old),
+            half(RenameMode::To, &new),
+            half(RenameMode::Both, &old).add_path(new.clone()),
+        ];
+
+        let actions = collect_batch_actions(&events);
+
+        assert_eq!(
+            actions,
+            BatchActions {
+                remove_dirs: vec![old.to_str().unwrap().to_string()],
+                ..BatchActions::default()
+            }
+        );
     }
 
     // ---- rename (RenameMode::Both) handling ----
@@ -745,16 +893,11 @@ mod tests {
         let pl = playlist_repo::create_playlist(&conn, "pl").unwrap();
         playlist_repo::add_to_playlist(&conn, pl, id).unwrap();
 
-        let mut removed = Vec::new();
-        let changed = apply_rename_events(
-            &conn,
-            &[rename_event(&old, &new)],
-            &mut removed,
-            &mut Vec::new(),
-        );
+        let mut removed = Removed::default();
+        let changed = apply_rename_events(&conn, &[rename_event(&old, &new)], &mut removed).changed;
 
         assert!(changed);
-        assert!(removed.is_empty());
+        assert!(removed.track_ids.is_empty());
         assert_eq!(
             library_repo::get_track_id_by_path(&conn, new.to_str().unwrap()).unwrap(),
             Some(id)
@@ -784,16 +927,12 @@ mod tests {
         let child_id = insert_track_at(&conn, &old_dir.join("01.mp3"));
         let other_id = insert_track_at(&conn, &dir.path().join("Other").join("02.mp3"));
 
-        let mut removed = Vec::new();
-        let changed = apply_rename_events(
-            &conn,
-            &[rename_event(&old_dir, &new_dir)],
-            &mut removed,
-            &mut Vec::new(),
-        );
+        let mut removed = Removed::default();
+        let changed =
+            apply_rename_events(&conn, &[rename_event(&old_dir, &new_dir)], &mut removed).changed;
 
         assert!(changed);
-        assert!(removed.is_empty());
+        assert!(removed.track_ids.is_empty());
         assert_eq!(
             library_repo::get_track_id_by_path(&conn, new_dir.join("01.mp3").to_str().unwrap())
                 .unwrap(),
@@ -824,16 +963,11 @@ mod tests {
         library_repo::increment_play_count(&conn, moved_id).unwrap();
         let displaced_id = insert_track_at(&conn, &new);
 
-        let mut removed = Vec::new();
-        let changed = apply_rename_events(
-            &conn,
-            &[rename_event(&old, &new)],
-            &mut removed,
-            &mut Vec::new(),
-        );
+        let mut removed = Removed::default();
+        let changed = apply_rename_events(&conn, &[rename_event(&old, &new)], &mut removed).changed;
 
         assert!(changed);
-        assert_eq!(removed, vec![displaced_id]);
+        assert_eq!(removed.track_ids, vec![displaced_id]);
         assert_eq!(
             library_repo::get_track_id_by_path(&conn, new.to_str().unwrap()).unwrap(),
             Some(moved_id)
@@ -973,11 +1107,11 @@ mod tests {
             split_half(RenameMode::From, &old),
             split_half(RenameMode::To, &new),
         ]);
-        let mut removed = Vec::new();
-        let changed = apply_rename_events(&conn, &events, &mut removed, &mut Vec::new());
+        let mut removed = Removed::default();
+        let changed = apply_rename_events(&conn, &events, &mut removed).changed;
 
         assert!(changed);
-        assert!(removed.is_empty());
+        assert!(removed.track_ids.is_empty());
         assert_eq!(
             library_repo::get_track_id_by_path(&conn, new.to_str().unwrap()).unwrap(),
             Some(id)
@@ -996,16 +1130,11 @@ mod tests {
         std::fs::write(&new, b"x").unwrap();
 
         let conn = test_conn();
-        let mut removed = Vec::new();
-        let changed = apply_rename_events(
-            &conn,
-            &[rename_event(&old, &new)],
-            &mut removed,
-            &mut Vec::new(),
-        );
+        let mut removed = Removed::default();
+        let changed = apply_rename_events(&conn, &[rename_event(&old, &new)], &mut removed).changed;
 
         assert!(!changed);
-        assert!(removed.is_empty());
+        assert!(removed.track_ids.is_empty());
         assert!(library_repo::get_all_tracks(&conn).unwrap().is_empty());
     }
 }

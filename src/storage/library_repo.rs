@@ -391,3 +391,20 @@ pub fn delete_track_by_path(
 
     Ok(cover_art_path)
 }
+
+/// Delete every track under the directory `dir` (at any depth). Returns the
+/// id and cached cover path of each deleted row. The match is literal, like
+/// `update_track_paths_by_prefix`.
+pub fn delete_tracks_by_prefix(
+    conn: &Connection,
+    dir: &str,
+) -> Result<Vec<(i64, Option<String>)>, AppError> {
+    let prefix = format!("{dir}{}", std::path::MAIN_SEPARATOR_STR);
+    let mut stmt = conn.prepare(
+        "DELETE FROM tracks
+         WHERE substr(file_path, 1, length(?1)) = ?1
+         RETURNING id, cover_art_path",
+    )?;
+    let rows = stmt.query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}

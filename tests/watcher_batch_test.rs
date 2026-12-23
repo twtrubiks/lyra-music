@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use lyra_music_lib::scanner::watcher::process_event_batch;
 use lyra_music_lib::storage::library_repo;
 use notify::EventKind;
-use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 
 fn create_event(path: &std::path::Path) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path.to_path_buf())
@@ -113,6 +113,189 @@ fn batch_keeps_tracks_that_are_unreadable_but_not_deleted() {
     if !unreachable {
         return;
     }
+    assert!(removed.is_empty());
+    assert_eq!(track_id(&db, &a), Some(id));
+}
+
+/// A lone rename half, as inotify reports a path moved into or out of the
+/// watched tree (it always carries a tracker).
+fn rename_half(mode: RenameMode, path: &std::path::Path) -> notify::Event {
+    notify::Event::new(EventKind::Modify(ModifyKind::Name(mode)))
+        .add_path(path.to_path_buf())
+        .set_tracker(1)
+}
+
+fn rename_both(from: &std::path::Path, to: &std::path::Path) -> notify::Event {
+    notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+        .add_path(from.to_path_buf())
+        .add_path(to.to_path_buf())
+        .set_tracker(1)
+}
+
+/// Regression: moving a folder into the watched tree is one event for the
+/// folder and none for the files in it, so the folder itself must be scanned.
+#[test]
+fn batch_imports_the_files_of_a_folder_moved_in() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+
+    let source = outside.path().join("Album");
+    std::fs::create_dir_all(source.join("disc2")).unwrap();
+    common::create_test_wav(&source, "a.wav");
+    common::create_test_wav(&source.join("disc2"), "b.wav");
+    let album = music_dir.path().join("Album");
+    std::fs::rename(&source, &album).unwrap();
+
+    let (changed, removed) =
+        process_event_batch(&[rename_half(RenameMode::To, &album)], &db, data_dir.path());
+
+    assert!(changed);
+    assert!(removed.is_empty());
+    assert!(track_id(&db, &album.join("a.wav")).is_some());
+    assert!(track_id(&db, &album.join("disc2").join("b.wav")).is_some());
+}
+
+/// A copied folder: files written before the watch on the new folder was in
+/// place are never reported one by one.
+#[test]
+fn batch_imports_the_files_of_a_created_folder() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+
+    let album = music_dir.path().join("Album");
+    std::fs::create_dir(&album).unwrap();
+    let a = common::create_test_wav(&album, "a.wav");
+    let folder_created =
+        notify::Event::new(EventKind::Create(CreateKind::Folder)).add_path(album.clone());
+
+    let (changed, _) =
+        process_event_batch(&[folder_created, create_event(&a)], &db, data_dir.path());
+
+    assert!(changed);
+    assert!(track_id(&db, &a).is_some());
+}
+
+/// Regression: a folder moved out of the watched tree (or to the trash) is
+/// one event for the folder only; its tracks stayed in the library as rows
+/// pointing at files that no longer exist.
+#[test]
+fn batch_removes_the_tracks_of_a_folder_moved_out() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+
+    let album = music_dir.path().join("Album");
+    let sibling = music_dir.path().join("Album 2");
+    std::fs::create_dir_all(album.join("disc2")).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    let a = common::create_test_wav(&album, "a.wav");
+    let b = common::create_test_wav(&album.join("disc2"), "b.wav");
+    let kept = common::create_test_wav(&sibling, "c.wav");
+    process_event_batch(
+        &[create_event(&a), create_event(&b), create_event(&kept)],
+        &db,
+        data_dir.path(),
+    );
+    let mut expected = vec![track_id(&db, &a).unwrap(), track_id(&db, &b).unwrap()];
+    expected.sort_unstable();
+
+    std::fs::rename(&album, outside.path().join("Album")).unwrap();
+    let (changed, mut removed) = process_event_batch(
+        &[rename_half(RenameMode::From, &album)],
+        &db,
+        data_dir.path(),
+    );
+    removed.sort_unstable();
+
+    assert!(changed);
+    assert_eq!(removed, expected);
+    assert!(track_id(&db, &a).is_none());
+    assert!(track_id(&db, &b).is_none());
+    assert!(track_id(&db, &kept).is_some());
+}
+
+#[test]
+fn batch_removes_the_tracks_of_a_deleted_folder() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+
+    let album = music_dir.path().join("Album");
+    std::fs::create_dir(&album).unwrap();
+    let a = common::create_test_wav(&album, "a.wav");
+    process_event_batch(&[create_event(&a)], &db, data_dir.path());
+    let id = track_id(&db, &a).unwrap();
+
+    std::fs::remove_dir_all(&album).unwrap();
+    let folder_removed =
+        notify::Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(album.clone());
+    let (changed, removed) = process_event_batch(&[folder_removed], &db, data_dir.path());
+
+    assert!(changed);
+    assert_eq!(removed, vec![id]);
+}
+
+/// A folder renamed inside the tree keeps its rows (ids, play counts) and is
+/// not parsed again; one whose files were never in the library is scanned.
+#[test]
+fn batch_renamed_folder_keeps_rows_and_untracked_one_is_imported() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+
+    let old = music_dir.path().join("Old");
+    std::fs::create_dir(&old).unwrap();
+    let a = common::create_test_wav(&old, "a.wav");
+    process_event_batch(&[create_event(&a)], &db, data_dir.path());
+    let id = track_id(&db, &a).unwrap();
+
+    let new = music_dir.path().join("New");
+    std::fs::rename(&old, &new).unwrap();
+    let (changed, removed) = process_event_batch(&[rename_both(&old, &new)], &db, data_dir.path());
+    assert!(changed);
+    assert!(removed.is_empty());
+    assert_eq!(track_id(&db, &new.join("a.wav")), Some(id));
+
+    // Files that appeared without an event of their own, then a rename.
+    let quiet = music_dir.path().join("Quiet");
+    std::fs::create_dir(&quiet).unwrap();
+    common::create_test_wav(&quiet, "q.wav");
+    let loud = music_dir.path().join("Loud");
+    std::fs::rename(&quiet, &loud).unwrap();
+    let (changed, _) = process_event_batch(&[rename_both(&quiet, &loud)], &db, data_dir.path());
+    assert!(changed);
+    assert!(track_id(&db, &loud.join("q.wav")).is_some());
+}
+
+/// Unmounting a drive is reported as the removal of every watched folder on
+/// it. The files are out of reach, not deleted — dropping their rows would
+/// cost the play counts and playlists of a whole drive each time it is
+/// unplugged.
+#[test]
+fn batch_keeps_the_tracks_of_an_unmounted_folder() {
+    let music_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Mutex::new(common::create_test_db()));
+
+    let album = music_dir.path().join("Album");
+    std::fs::create_dir(&album).unwrap();
+    let a = common::create_test_wav(&album, "a.wav");
+    process_event_batch(&[create_event(&a)], &db, data_dir.path());
+    let id = track_id(&db, &a).unwrap();
+
+    // What is left once the filesystem is gone: nothing at these paths.
+    std::fs::remove_dir_all(&album).unwrap();
+    let unmounted = notify::Event::new(EventKind::Remove(RemoveKind::Other))
+        .add_path(album.clone())
+        .set_info("unmount");
+    let (changed, removed) =
+        process_event_batch(&[modify_event(&a), unmounted], &db, data_dir.path());
+
+    assert!(!changed);
     assert!(removed.is_empty());
     assert_eq!(track_id(&db, &a), Some(id));
 }
