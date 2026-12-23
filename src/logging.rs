@@ -105,7 +105,7 @@ impl log::Log for Logger {
             record.level(),
             record.target(),
         );
-        eprint!("{line}");
+        write_stderr(&line);
         if let Some(file) = self.file.lock_recover().as_mut() {
             file.write_line(&line);
         }
@@ -118,13 +118,22 @@ impl log::Log for Logger {
     }
 }
 
+/// Write to stderr, ignoring failure. `eprint!` panics when stderr cannot be
+/// written to (the terminal the app was started from is gone, or a closed
+/// pipe); the panic hook logs, which would panic again and abort the app.
+fn write_stderr(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
 /// Starts logging to stderr and `<data_dir>/logs/lyra.log`, and records
 /// panics. Never fails.
 pub fn init(data_dir: Option<&Path>) {
     let file = data_dir.and_then(|dir| match LogFile::open(&dir.join("logs")) {
         Ok(file) => Some(file),
         Err(e) => {
-            eprintln!("[lyra] log file unavailable, logging to stderr only: {e}");
+            write_stderr(&format!(
+                "[lyra] log file unavailable, logging to stderr only: {e}\n"
+            ));
             None
         }
     });
