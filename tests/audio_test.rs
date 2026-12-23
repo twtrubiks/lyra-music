@@ -928,3 +928,26 @@ fn test_seek_meant_for_previous_track_is_ignored_once_next_started() {
         "the new track should still be near its start, got {pos}"
     );
 }
+
+/// Regression: once a track has played out (or failed to load) the sink is
+/// empty, and un-pausing it plays nothing. `resume` must say so, so the
+/// caller can start the track again instead of leaving Play a dead key.
+#[test]
+#[cfg_attr(not(feature = "audio-tests"), ignore)]
+fn test_resume_reports_when_there_is_nothing_to_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = common::create_test_wav(dir.path(), "resume.wav"); // 0.1s
+
+    let mut player = AudioPlayer::new().expect("need audio device");
+    assert!(!player.resume(), "nothing was ever loaded");
+
+    player.load_and_play(wav.to_str().unwrap(), 0.1).unwrap();
+    player.pause();
+    assert!(player.resume(), "a paused track resumes");
+
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(player.has_track_ended());
+    player.acknowledge_track_ended();
+    assert!(!player.resume(), "the track played out");
+    assert!(!player.is_playing());
+}

@@ -142,6 +142,17 @@ impl AudioPlayer {
         }
     }
 
+    /// Un-pause the loaded track. Returns `false` when there is none — it
+    /// played out, or failed to load — so un-pausing would play nothing and
+    /// the caller has to start a track instead.
+    pub fn resume(&self) -> bool {
+        if !self.track_loaded {
+            return false;
+        }
+        self.play();
+        true
+    }
+
     pub fn pause(&self) {
         if let Some(ref sink) = self.sink {
             sink.pause();

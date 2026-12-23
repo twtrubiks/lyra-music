@@ -1025,12 +1025,22 @@ impl AppModel {
         }
         if self.is_playing {
             self.backend.pause();
-        } else {
-            self.backend.resume();
+        } else if !self.backend.resume() {
+            self.replay_current(cx);
+            return;
         }
         self.is_playing = !self.is_playing;
         cx.emit(AppEvent::Progress);
         cx.notify();
+    }
+
+    /// Start the current track again from the top. For when the player has
+    /// nothing loaded to resume: the queue ran out, or the load failed.
+    fn replay_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.queue.current_index() {
+            self.last_manual_change = Instant::now();
+            self.play_track_at(index, cx);
+        }
     }
 
     pub fn seek(&mut self, secs: f64, cx: &mut Context<Self>) {
@@ -1121,6 +1131,11 @@ impl AppModel {
             BackendEvent::WatcherError(message) => Self::notify_watcher_error(&message, cx),
             BackendEvent::Next => self.next(cx),
             BackendEvent::Previous => self.prev(cx),
+            BackendEvent::Play => {
+                if !self.backend.resume() {
+                    self.replay_current(cx);
+                }
+            }
             BackendEvent::ShowWindow | BackendEvent::ToggleWindow | BackendEvent::Quit => {}
         }
     }

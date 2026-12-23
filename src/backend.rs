@@ -104,8 +104,9 @@ impl Backend {
         self.player.lock_recover().pause();
     }
 
-    pub fn resume(&self) {
-        self.player.lock_recover().play();
+    /// Un-pause. `false` when no track is loaded (see `AudioPlayer::resume`).
+    pub fn resume(&self) -> bool {
+        self.player.lock_recover().resume()
     }
 
     pub fn stop(&self) {

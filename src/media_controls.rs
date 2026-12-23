@@ -173,16 +173,26 @@ fn load_track(db: &Mutex<Connection>, id: i64) -> Option<Track> {
 
 fn handle_event(sink: &EventSink, player: &SharedPlayer, event: &MediaControlEvent) {
     match event {
-        MediaControlEvent::Play => player.lock_recover().play(),
+        MediaControlEvent::Play => {
+            if !player.lock_recover().resume() {
+                sink(BackendEvent::Play);
+            }
+        }
         // The UI owns the queue and mirrors the player's playing flag; a real
         // stop would drop the loaded track behind its back.
         MediaControlEvent::Pause | MediaControlEvent::Stop => player.lock_recover().pause(),
         MediaControlEvent::Toggle => {
-            let p = player.lock_recover();
-            if p.is_playing() {
-                p.pause();
-            } else {
-                p.play();
+            let resumed = {
+                let p = player.lock_recover();
+                if p.is_playing() {
+                    p.pause();
+                    true
+                } else {
+                    p.resume()
+                }
+            };
+            if !resumed {
+                sink(BackendEvent::Play);
             }
         }
         MediaControlEvent::Next => sink(BackendEvent::Next),

@@ -56,11 +56,17 @@ impl ksni::Tray for LyraTray {
             StandardItem {
                 label: "Play / Pause".into(),
                 activate: Box::new(|this: &mut Self| {
-                    let p = this.player.lock_recover();
-                    if p.is_playing() {
-                        p.pause();
-                    } else {
-                        p.play();
+                    let resumed = {
+                        let p = this.player.lock_recover();
+                        if p.is_playing() {
+                            p.pause();
+                            true
+                        } else {
+                            p.resume()
+                        }
+                    };
+                    if !resumed {
+                        (this.sink)(BackendEvent::Play);
                     }
                 }),
                 ..Default::default()

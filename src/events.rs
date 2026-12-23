@@ -20,6 +20,9 @@ pub enum BackendEvent {
     /// forwarded instead of handled where they arrive.
     Next,
     Previous,
+    /// Play was asked for with no track loaded in the player (the queue ran
+    /// out, or the load failed): only the queue knows what to start.
+    Play,
     ShowWindow,
     /// Left click on the tray icon.
     ToggleWindow,
