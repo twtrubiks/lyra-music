@@ -6,7 +6,7 @@ authors = ["twtrubiks"]
 license = "MIT"
 repository = "https://github.com/twtrubiks/lyra-music"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 
 [lib]
 name = "lyra_music_lib"

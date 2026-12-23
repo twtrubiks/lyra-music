@@ -118,7 +118,7 @@ Notes:
 
 ## Prerequisites
 
-- [Rust toolchain](https://rustup.rs/) (rustup, Rust 1.95+)
+- [Rust toolchain](https://rustup.rs/) (rustup, Rust 1.100+)
 - A Vulkan driver (already present on most desktops; `mesa-vulkan-drivers` for Mesa)
 
 Building on Debian/Ubuntu needs:

@@ -16,7 +16,7 @@ cargo build --release               # 正式建置（target/release/lyra-music�
 scripts/build-appimage.sh           # 打包 AppImage
 
 cargo test                          # 單元測試＋整合測試
-cargo test storage_test             # 單一測試檔案
+cargo test --test storage_test      # 單一測試檔案
 cargo test --features audio-tests   # 包含音訊裝置測試
 cargo fmt --check
 cargo clippy -- -D warnings
@@ -41,12 +41,12 @@ ui/（畫面，綁視窗）  ──讀取／呼叫──  app.rs AppModel（狀�
                      背景執行緒 ── events.rs BackendEvent（經 channel）
 ```
 
-- `main.rs` — 進入點：日誌、`Backend::start`、系統匣、`AppModel`、開視窗。`QuitMode::Explicit`：關視窗不結束程式（留在系統匣繼續播放）；系統匣註冊失敗時，關視窗就結束。系統匣的 Show／左鍵點擊在沒有視窗時重開一個。背景執行緒的事件經 `EventSink` → unbounded channel → 主執行緒的 task，每個事件帶產生當下的 `Instant`
+- `main.rs` — 進入點：日誌、`Backend::start`、系統匣、`AppModel`、開視窗。`QuitMode::Explicit`：關視窗不結束程式（留在系統匣繼續播放）；系統匣註冊失敗時，關視窗就結束。系統匣的 Show／左鍵點擊在沒有視窗時重開一個。背景執行緒的事件經 `EventSink` → unbounded channel → 主執行緒的 task；`PlayerState` 事件帶產生當下的 `Instant`
 - `app.rs` — `AppModel`（app 層 Entity）：音樂庫、播放清單、播放佇列、播放器鏡像、歌詞、Mini／歌詞面板開關、設定。播放指令直接同步呼叫 `Backend`（只拿很短的播放器鎖，天然保序）；**碰資料庫或磁碟的一律走 `AppModel::run`（背景執行緒做、結果回主執行緒）**。對外事件 `AppEvent`：`Notice`（要顯示給使用者）、`Progress`（250ms 的進度）、`TracksChanged`／`TracksRemoved`／`PlaylistTracksChanged`（各列表據此重抓或即時移除）。`Lang` 是存介面語言的 Global，`tr(cx, key)`／`trp(cx, key, params)` 翻譯
 - `backend.rs` — `Backend`：介面能要求後端做的所有事（原本的 Tauri command）。碰檔案 I/O 的方法採短鎖模式：短鎖取資料 → 放鎖做檔案 I/O → 需要時再上鎖寫 DB（`get_track_lyrics`、`update_track_metadata` 為範例）。啟動播放器輪詢執行緒（250ms；**play_count 在此入帳**——完成偵測與 DB 寫入同執行緒同鎖，`AppModel` 僅透過 level-triggered 的 `completion_seq` 鏡像顯示）
 - `events.rs` — `BackendEvent`：`PlayerState`、`LibraryChanged`、`TracksRemoved`、`WatcherError`、`Next`／`Previous`（系統匣與媒體鍵；佇列在 `AppModel`，所以轉送而不是就地處理）、`ShowWindow`／`ToggleWindow`／`Quit`
 - `ui/` — `mod.rs`（`MainView`：版面、全域快捷鍵、拖放匯入、通知、Mini 模式、圖示資源 `AppAssets`）、`sidebar.rs`、`track_page.rs`（音樂庫／播放清單／單一演出者／單一專輯／最常播放共用的曲目列表頁：`uniform_list` 虛擬捲動、多選、排序、欄寬與隱藏欄位、右鍵選單、拖到播放清單）、`browse.rs`（演出者、專輯牆）、`player_bar.rs`、`lyrics.rs`、`dialogs.rs`（快捷鍵、監控資料夾、屬性與編輯）、`theme.rs`（配色）
-- `logic/` — 不依賴 GPUI 的純函式，各自帶單元測試：`playmode`、`queue`（播放佇列：換曲、隨機、移除、重排）、`selection`、`reorder`、`sorting`、`format`、`lrc`、`resume`（斷點續播與存檔節流）、`columns`、`keyboard`、`reveal`。**新邏輯優先寫在這裡**，`app.rs`／`ui/` 只做接線
+- `logic/` — 不依賴 GPUI 的純函式，各自帶單元測試：`playmode`、`queue`（播放佇列：換曲、隨機、移除、重排）、`selection`、`reorder`、`sorting`、`format`、`lrc`、`resume`（斷點續播與存檔節流）、`columns`、`keyboard`、`reveal`、`marquee`（正在播放文字的捲動）、`glide`（歌詞捲到中央的緩動）。**新邏輯優先寫在這裡**，`app.rs`／`ui/` 只做接線
 - `i18n/` — `en.rs`／`zh_tw.rs` 兩份字典（key 相同）、`mod.rs`（偵測系統語言、插值、複數）。**使用者可見字串一律走 `tr`／`trp`，不可寫死**。`notify_critical` 第一個參數是 `action.*` 的 key。系統匣選單與 `AppError` 前綴不在 i18n 範圍內（維持英文）
 - `settings.rs` — 介面設定（語言、排序、欄寬、欄位顯示）存資料目錄的 `settings.json`；讀不到或壞掉就用預設值
 - `service/library.rs` — 匯入（鎖外解析、分塊短鎖插入）、批次移除／丟垃圾桶
@@ -54,7 +54,7 @@ ui/（畫面，綁視窗）  ──讀取／呼叫──  app.rs AppModel（狀�
 - `audio/player.rs` — rodio sink 封裝，支援無縫播放（pre-decode + 排入同一 sink）。rodio 的 `Player` 只能從佇列前端跳過、無法抽掉尾端，所以已排入的下一首以 `audio/cancellable.rs` 的 `Cancellable` 包裝：`queue_next` 再呼叫即替換、`clear_queued_next` 取消（被取消的來源輪到時立刻結束）。`AppModel` 在「下一首可能改變」時（刪除曲目、切換隨機／循環、從來源播放清單移除或重新排序、seek）必須呼叫 `requeue_next`／`queue_next` 重新同步，否則舊的下一首照播
 - `scanner/` — `folder_scanner.rs`（walkdir 掃描）、`watcher.rs`（notify 即時監控；事件經 2 秒 debounce 合批（持續事件流下批次最長累積 10 秒就強制處理），notify 回報的錯誤與事件佇列溢位（inotify 以帶 rescan 旗標的一般事件回報，不是 `Err`）以 `WatcherError` 事件通知（60 秒限流）；啟動時最近一筆錯誤另存於 `PendingWatcherError`，`AppModel::new` 以 `take_watcher_error` 取一次。一批至多發一次 `LibraryChanged`，`AppModel` 全量重抓並同步播放佇列與目前曲目的 `file_path`（改名後 Next／無縫預載才不用舊路徑），各列表頁收到 `TracksChanged` 重載；刪除走 `TracksRemoved` 帶 track ids，`AppModel` 集中清理佇列與播放清單。匯入先去重同檔重複事件後重用 `import_audio_files`，不持 DB 鎖做檔案 I/O。刻意不做增量 payload）
 - `metadata/` — `reader.rs`（lofty 讀取；含歌詞：sidecar `.lrc` 優先、fallback 內嵌標籤）、`writer.rs`（標籤寫入）、`lyrics_online.rs`（LRCLIB 線上歌詞查詢，僅使用者手動觸發；兩段式：`/api/get` 精確匹配優先——duration 容差僅 ±2 秒，重轉檔/尾端靜音必漏——404 後 fallback `/api/search`，title 正規化後須完全相等（排除 medley），artist 採雙向包含比對——接受「Jay Chou 周杰倫」式裝飾異寫（部分曲目在 LRCLIB 上只有這種寫法），拒絕不同歌手，兩側須非空（`contains("")` 恆真）——並在 ±15 秒內取時長最接近本地檔者（更遠視為不同版本，寧可回報找不到）；同步歌詞以 `create_new` 快取為 sidecar，不覆蓋既有檔）
-- `models/` — Serde 結構體：Track、Playlist、PlayerState、ArtistSummary、AlbumSummary
+- `models/` — Serde 結構體：Track、Playlist、PlayerState、ArtistSummary、AlbumSummary、WatchedFolder、TrackDetails、ImportResult、FailedFile
 - `error.rs` — `AppError` 列舉（thiserror）
 - `lock.rs` — `LockRecover::lock_recover()`：上鎖並在鎖中毒（持鎖的執行緒 panic）時復原、清除中毒旗標、記一筆 error。**App 內的 `Mutex` 一律用 `lock_recover()`，不要用 `lock()`**——否則一次 panic 就讓播放器或資料庫整個不能用，直到重開 App
 - `logging.rs` — 診斷日誌：`log::error!`／`warn!`／`info!` 同時寫 stderr 與資料目錄的 `logs/lyra.log`（上限 1 MB，寫滿改名為 `lyra.old.log` 並只留這一個，UTC 時間戳）；相依套件的訊息只收 warn 以上。另有 panic hook 寫入日誌，日誌檔開不了時退回只寫 stderr（不擋啟動）。打包後沒有終端機，**要回報問題一律用 `log::` 巨集，不要用 `eprintln!`**
@@ -77,7 +77,7 @@ ui/（畫面，綁視窗）  ──讀取／呼叫──  app.rs AppModel（狀�
 - **Clippy pedantic** 強制啟用（`-D warnings`），`unsafe_code` 禁用
 - `unwrap_used` = warn、`clone_on_ref_ptr` = warn
 - rustfmt：`max_width = 100`、`use_field_init_shorthand = true`
-- MSRV：1.95（edition 2024）
+- MSRV：1.100（edition 2024）
 
 ### 版本
 
@@ -93,7 +93,6 @@ ui/（畫面，綁視窗）  ──讀取／呼叫──  app.rs AppModel（狀�
 - 保持變更易於還原（小範圍、小型 commit、清晰的影響範圍）
 - 對於有風險的變更，在合併前定義回滾路徑
 - 避免阻礙安全回滾的混合巨型補丁
-- 實作前用程式碼搜尋驗證假設
 - 優先選擇確定性行為而非聰明的捷徑
 - 如果不確定，留下帶有驗證脈絡的具體 TODO，而非隱藏的猜測
 
@@ -117,5 +116,5 @@ ui/（畫面，綁視窗）  ──讀取／呼叫──  app.rs AppModel（狀�
 - **掃描 symlink 去重的範圍**：`folder_scanner.rs` 以 canonical path 記錄已走訪目錄並 `skip_current_dir()`，但 `visited_dirs` 只活在單次 `scan_folder` 內。同一目錄在**同一次掃描**裡經實體路徑與 symlink 各被走到時只匯入一次，保留的是檔案系統先列舉到的那條路徑（不保證是實體路徑）；若使用者把實體資料夾和指向它的 symlink 分別加成兩個音樂庫來源，仍會以兩個 `file_path` 各匯入一筆（DB 以路徑字串去重，不 canonicalize）。修正前已重複匯入的曲目不會自動清理。
 - **lofty 歌詞 ItemKey**：ID3 的 USLT frame 對映到 `ItemKey::UnsyncLyrics`，不是 `ItemKey::Lyrics`（後者對映 Vorbis `LYRICS`/MP4 `©lyr`）。`read_lyrics` 兩個都查才同時支援 MP3 與 FLAC。sidecar `.lrc` 僅支援 UTF-8，非 UTF-8（GBK/Big5 常見）會跳過並 fallback 內嵌標籤，不會顯示亂碼。
 - **lofty 錯誤訊息**：0.25 起 `FileParseError`／`FileEncodingError` 的 `Display` 只有 `failed to parse file`／`failed to write to file`，真正原因（找不到檔案、權限不足）在 `source()` 鏈裡。會顯示給使用者或寫進日誌的 lofty 錯誤一律用 `metadata/reader.rs` 的 `error_chain` 格式化，不要直接 `{e}`／`to_string()`。
-- **線上歌詞 HTTP client 選型**：用 ureq 3（預設 rustls + ring + webpki-roots，零系統依賴），不用 reqwest——reqwest 0.13 的 `rustls` feature 走 aws-lc-rs，建置需要 cmake（本機與 CI 未必有）；`native-tls` 則吃系統 openssl-dev。blocking API 也與「`Backend` 方法全是同步、由 `AppModel::run` 丟到背景執行緒」的既有模式一致。
+- **線上歌詞 HTTP client 選型**：用 ureq 3（rustls + webpki-roots，不需系統 openssl-dev），不用 reqwest。ureq 的 blocking API 與「`Backend` 方法全是同步、由 `AppModel::run` 丟到背景執行緒」的既有模式一致；reqwest 的 `native-tls` 還需要系統 openssl-dev。目前 `Cargo.lock` 的 rustls 會帶進 aws-lc-rs（經 aws-lc-sys 編譯 C 程式碼）。
 - **音訊裝置開啟時的 ALSA 訊息**：在 PipeWire 的 ALSA 相容層上，啟動時 stderr 會出現數十行 `audio stream error: ALSA function 'snd_pcm_avail_delay' failed`（rodio 的預設錯誤回呼直接印出，不經 `log`）。只在開啟裝置時出現，播放正常。

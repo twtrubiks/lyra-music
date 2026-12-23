@@ -724,10 +724,7 @@ impl TrackPage {
                 .child(title(tr(cx, "sidebar.mostPlayed")))
                 .child(count_label),
             ActiveView::Playlist(id) => {
-                let name = model
-                    .playlist(*id)
-                    .map(|pl| pl.name.clone())
-                    .unwrap_or_default();
+                let name = model.playlist(*id).map_or_default(|pl| pl.name.clone());
                 row.child(title(name)).child(
                     Button::new("play-all")
                         .primary()

@@ -118,7 +118,7 @@ AppImage 只包執行檔，系統需要 ALSA（`libasound2`）、`libxkbcommon-x
 
 ## 前置需求
 
-- [Rust toolchain](https://rustup.rs/) (rustup, Rust 1.95+)
+- [Rust toolchain](https://rustup.rs/) (rustup, Rust 1.100+)
 - Vulkan 驅動（一般桌面已經有；Mesa 為 `mesa-vulkan-drivers`）
 
 Debian/Ubuntu 建置需要：
