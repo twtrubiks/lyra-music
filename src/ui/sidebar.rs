@@ -11,8 +11,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div,
 };
 
 use crate::app::{AppModel, Lang, tr, trp};
@@ -152,28 +152,7 @@ impl Sidebar {
     // ── Folders ─────────────────────────────────────────────────────────
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
-        let model = self.model.clone();
-        cx.spawn(async move |_, cx| match picked.await {
-            Ok(Ok(Some(paths))) => {
-                if let Some(folder) = paths.into_iter().next() {
-                    let folder = folder.to_string_lossy().into_owned();
-                    model.update(cx, |model, cx| model.scan_folder(folder, cx));
-                }
-            }
-            Ok(Ok(None)) | Err(_) => {}
-            Ok(Err(err)) => {
-                model.update(cx, |_, cx| {
-                    AppModel::notify_critical("action.scanFolder", &err, cx);
-                });
-            }
-        })
-        .detach();
+        super::pick_folder(self.model.clone(), cx);
     }
 
     // ── Rendering ───────────────────────────────────────────────────────
@@ -472,7 +451,7 @@ impl Render for Sidebar {
                                             if scanning {
                                                 "folders.scanning"
                                             } else {
-                                                "folders.scan"
+                                                "folders.add"
                                             },
                                         ),
                                         icon(Lucide::FolderPlus),

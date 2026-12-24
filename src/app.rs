@@ -616,7 +616,7 @@ impl AppModel {
             cx,
             move |backend| (backend.scan_folder(&folder), backend.get_all_tracks()),
             |this, (result, fresh), cx| {
-                this.finish_import(result, fresh, "action.scanFolder", None, cx);
+                this.finish_import(result, fresh, "action.addFolder", None, cx);
             },
         );
     }

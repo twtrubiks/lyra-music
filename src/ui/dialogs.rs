@@ -11,7 +11,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Global, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 
 use crate::app::{AppModel, tr};
@@ -19,7 +20,8 @@ use crate::backend::Backend;
 use crate::logic::format::{format_duration, format_file_size, format_sample_rate};
 use crate::models::track::TrackDetails;
 use crate::models::watched_folder::WatchedFolder;
-use crate::ui::{icon, run_bg, theme};
+use crate::ui::{icon, pick_folder, run_bg, theme};
+use gpui_kit::assets::IconName as Lucide;
 
 // ── Keyboard shortcuts ──────────────────────────────────────────────────
 
@@ -158,11 +160,39 @@ struct WatchedFolders {
     folders: Vec<WatchedFolder>,
     loading: bool,
     removing: Option<String>,
+    /// Whether a scan was running when the model last changed: the list is
+    /// loaded again when one ends, since it may have added a folder.
+    scanning: bool,
+    _subscription: Subscription,
 }
 
 impl WatchedFolders {
     fn new(model: Entity<AppModel>, cx: &mut Context<Self>) -> Self {
-        let backend = model.read(cx).backend();
+        let subscription = cx.observe(&model, |this, model, cx| {
+            let scanning = model.read(cx).is_scanning();
+            let finished = this.scanning && !scanning;
+            if this.scanning != scanning {
+                this.scanning = scanning;
+                cx.notify();
+            }
+            if finished {
+                this.load(cx);
+            }
+        });
+        let mut this = Self {
+            scanning: model.read(cx).is_scanning(),
+            model,
+            folders: Vec::new(),
+            loading: true,
+            removing: None,
+            _subscription: subscription,
+        };
+        this.load(cx);
+        this
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let backend = self.model.read(cx).backend();
         run_bg(
             cx,
             backend,
@@ -180,12 +210,6 @@ impl WatchedFolders {
                 cx.notify();
             },
         );
-        Self {
-            model,
-            folders: Vec::new(),
-            loading: true,
-            removing: None,
-        }
     }
 
     fn remove(&mut self, path: String, cx: &mut Context<Self>) {
@@ -283,6 +307,28 @@ impl Render for WatchedFolders {
                                         })),
                                 )
                         })),
+                )
+            })
+            .when(!self.loading, |this| {
+                let model = self.model.clone();
+                this.child(
+                    h_flex().child(
+                        Button::new("add-folder")
+                            .outline()
+                            .small()
+                            .icon(icon(Lucide::FolderPlus))
+                            .label(tr(
+                                cx,
+                                if self.scanning {
+                                    "folders.scanning"
+                                } else {
+                                    "folders.add"
+                                },
+                            ))
+                            .loading(self.scanning)
+                            .disabled(self.scanning)
+                            .on_click(move |_, _, cx| pick_folder(model.clone(), cx)),
+                    ),
                 )
             })
             .child(

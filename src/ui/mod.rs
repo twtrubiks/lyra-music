@@ -23,8 +23,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, AssetSource, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
     Global, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ParentElement as _,
-    Pixels, Render, SharedString, Size, Styled as _, Subscription, Window, WindowBounds, div, px,
-    size,
+    PathPromptOptions, Pixels, Render, SharedString, Size, Styled as _, Subscription, Window,
+    WindowBounds, div, px, size,
 };
 
 use crate::app::{AppEvent, AppModel, Lang, NoticeLevel, tr, trp};
@@ -112,6 +112,31 @@ pub fn run_bg<V: 'static, T: Send + 'static>(
     cx.spawn(async move |this, cx| {
         let result = task.await;
         this.update(cx, |this, cx| done(this, result, cx)).ok();
+    })
+    .detach();
+}
+
+/// Ask for a folder, then scan it into the library and start watching it.
+pub fn pick_folder(model: Entity<AppModel>, cx: &mut App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: None,
+    });
+    cx.spawn(async move |cx| match picked.await {
+        Ok(Ok(Some(paths))) => {
+            if let Some(folder) = paths.into_iter().next() {
+                let folder = folder.to_string_lossy().into_owned();
+                model.update(cx, |model, cx| model.scan_folder(folder, cx));
+            }
+        }
+        Ok(Ok(None)) | Err(_) => {}
+        Ok(Err(err)) => {
+            model.update(cx, |_, cx| {
+                AppModel::notify_critical("action.addFolder", &err, cx);
+            });
+        }
     })
     .detach();
 }
