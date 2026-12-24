@@ -449,6 +449,34 @@ fn spawn_library_reconcile(db: Arc<Mutex<Connection>>, data_dir: PathBuf, sink: 
     });
 }
 
+/// One poll of the player: detect a gapless transition or the end of the
+/// track, and describe the player as it is now.
+///
+/// At most one of the two per poll. A queued track shorter than the polling
+/// interval has started and finished by the time it is first seen; its end
+/// is left for the next poll, so each snapshot carries one event and one
+/// completion — the model acts on one event per snapshot, and the play
+/// count is credited from `last_completed_track_id` alone.
+pub fn poll_player(p: &mut AudioPlayer) -> PlayerState {
+    let transitioned = p.check_gapless_transition();
+    let ended = !transitioned && p.has_track_ended();
+    if ended {
+        p.acknowledge_track_ended();
+    }
+    PlayerState {
+        is_playing: p.is_playing(),
+        current_track_id: p.get_current_track_id(),
+        position_secs: p.get_pos(),
+        duration_secs: p.get_duration(),
+        volume: p.get_volume(),
+        track_ended: ended,
+        gapless_queued: p.is_gapless_queued(),
+        gapless_transitioned: transitioned,
+        completion_seq: p.completion_seq(),
+        last_completed_track_id: p.last_completed_track_id(),
+    }
+}
+
 fn spawn_player_polling(
     shutdown: Arc<AtomicBool>,
     sink: EventSink,
@@ -470,31 +498,15 @@ fn spawn_player_polling(
             std::thread::sleep(std::time::Duration::from_millis(250));
             let (state, taken_at) = {
                 let mut p = player.lock_recover();
-                let transitioned = p.check_gapless_transition();
-                let ended = p.has_track_ended();
-                if ended {
-                    p.acknowledge_track_ended();
-                }
-                let state = PlayerState {
-                    is_playing: p.is_playing(),
-                    current_track_id: p.get_current_track_id(),
-                    position_secs: p.get_pos(),
-                    duration_secs: p.get_duration(),
-                    volume: p.get_volume(),
-                    track_ended: ended,
-                    gapless_queued: p.is_gapless_queued(),
-                    gapless_transitioned: transitioned,
-                    completion_seq: p.completion_seq(),
-                    last_completed_track_id: p.last_completed_track_id(),
-                };
+                let state = poll_player(&mut p);
                 // Stamped under the lock: a snapshot taken before a manual
                 // track change must read as older than that change.
                 (state, std::time::Instant::now())
             };
             // DB write outside the player lock — lock scopes stay disjoint.
-            // At most one completion can occur per poll cycle for real-length
-            // tracks, so crediting last_completed_track_id per seq advance
-            // covers every completion.
+            // `poll_player` records at most one completion per poll, so
+            // crediting last_completed_track_id per seq advance covers
+            // every completion.
             if state.completion_seq > credited_seq {
                 credited_seq = state.completion_seq;
                 if let Some(id) = state.last_completed_track_id {

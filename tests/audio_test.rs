@@ -984,3 +984,37 @@ fn test_seek_while_last_track_is_ending_does_not_block() {
         "a seek never returned"
     );
 }
+
+/// Regression: a queued track shorter than the polling interval has both
+/// started and finished by the next poll. Reporting the transition and the
+/// end in one snapshot stopped playback there (the transition won, the end
+/// was never acted on) and credited one play instead of two, to the wrong
+/// track. Each must get a snapshot of its own.
+#[test]
+#[cfg_attr(not(feature = "audio-tests"), ignore)]
+fn test_poll_reports_transition_and_end_in_separate_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav1 = common::create_test_wav(dir.path(), "poll1.wav"); // 0.1s
+    let wav2 = common::create_test_wav(dir.path(), "poll2.wav"); // 0.1s
+
+    let mut player = AudioPlayer::new().expect("need audio device");
+    player.load_and_play(wav1.to_str().unwrap(), 0.1).unwrap();
+    player.set_current_track_id(Some(1));
+    player.queue_next(wav2.to_str().unwrap(), 2, 0.1).unwrap();
+
+    // Both tracks are over before the first poll.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let first = lyra_music_lib::backend::poll_player(&mut player);
+    assert!(first.gapless_transitioned);
+    assert!(!first.track_ended);
+    assert_eq!(first.current_track_id, Some(2));
+    assert_eq!(first.completion_seq, 1);
+    assert_eq!(first.last_completed_track_id, Some(1));
+
+    let second = lyra_music_lib::backend::poll_player(&mut player);
+    assert!(!second.gapless_transitioned);
+    assert!(second.track_ended);
+    assert_eq!(second.completion_seq, 2);
+    assert_eq!(second.last_completed_track_id, Some(2));
+}
