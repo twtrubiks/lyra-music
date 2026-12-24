@@ -406,3 +406,51 @@ fn test_read_track_details_nonexistent_file() {
     let result = reader::read_track_details("/nonexistent/file.mp3", &track);
     assert!(result.is_err());
 }
+
+/// A minimal MP3 whose only tag is ID3v1: a few silent MPEG-1 Layer III
+/// frames (128 kbps, 44.1 kHz) followed by the 128-byte tag.
+fn create_id3v1_only_mp3(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    fn field(text: &str, len: usize) -> Vec<u8> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.resize(len, 0);
+        bytes
+    }
+    let mut data = Vec::new();
+    for _ in 0..8 {
+        data.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        data.extend_from_slice(&[0u8; 413]);
+    }
+    data.extend_from_slice(b"TAG");
+    data.extend(field("Old Title", 30));
+    data.extend(field("Old Artist", 30));
+    data.extend(field("Old Album", 30));
+    data.extend_from_slice(b"2001");
+    data.extend(field("", 30));
+    data.push(12);
+    let path = dir.join(name);
+    std::fs::write(&path, data).unwrap();
+    path
+}
+
+/// Regression: an MP3 with nothing but an ID3v1 tag was edited in that tag.
+/// ID3v1 holds 30 Latin-1 characters per field, so a Chinese (or simply
+/// long) title was saved as "??????…" with no error — the title was
+/// destroyed in the file while the library showed the new one until the
+/// next rescan. The edit must go to an ID3v2 tag instead, carrying over the
+/// fields that were not edited.
+#[test]
+fn test_write_metadata_id3v1_only_keeps_non_latin_and_long_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create_id3v1_only_mp3(dir.path(), "old.mp3");
+    let path_str = path.to_str().unwrap();
+    let before = reader::read_metadata(path_str).unwrap();
+    assert_eq!(before.title, "Old Title");
+
+    let title = "回到過去：一個超過三十個字元、ID3v1 放不下的標題 (Live at the Stadium, 2001)";
+    writer::write_metadata(path_str, Some(title), None, None).unwrap();
+
+    let after = reader::read_metadata(path_str).unwrap();
+    assert_eq!(after.title, title);
+    assert_eq!(after.artist, "Old Artist");
+    assert_eq!(after.album, "Old Album");
+}
