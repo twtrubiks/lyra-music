@@ -4530,7 +4530,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-music"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",

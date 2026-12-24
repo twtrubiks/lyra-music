@@ -63,7 +63,7 @@ Further reading: [Why Rust](docs/why-rust.md)
 | ---------------- | -------------------------- | -------------------------------------------------------------------------- |
 | Interface        | GPUI Kit 1 (GPUI 0.3)      | GPU-rendered native interface; state and views are Rust                    |
 | Audio Engine     | rodio 0.23                 | Pure Rust, no need for system audio frameworks such as GStreamer or MPV    |
-| Metadata Parsing | lofty 0.25                 | Read/write ID3/Vorbis/MP4 tags and cover art                               |
+| Metadata Parsing | lofty 0.26                 | Read/write ID3/Vorbis/MP4 tags and cover art                               |
 | File Watching    | notify 9                   | Detects folder changes and updates the music library                       |
 | Database         | SQLite (rusqlite, bundled) | WAL mode, schema migrations                                                |
 | Online Lyrics    | ureq 3 (rustls)            | Manual LRCLIB search; synced lyrics are cached as a `.lrc` sidecar         |
@@ -88,7 +88,8 @@ Other features:
 - Time-synced scrolling lyrics and online lyrics search (LRCLIB) -- see [Lyrics](#lyrics) for how to get them
 - Artist / Album browse views (grid covers, search filtering, detail views)
 - Track metadata editing (title, artist, album written back to file)
-- Real-time folder watching (add/modify/delete automatically syncs music library; same-filesystem moves/renames preserve play stats and playlist membership; watched folders can be viewed and removed without affecting imported tracks, with missing paths flagged)
+- Real-time folder watching (add/modify/delete automatically syncs music library; same-filesystem moves/renames preserve play stats and playlist membership; watched folders can be added, viewed and removed without affecting imported tracks, with missing paths flagged)
+- Library folders are reconciled at startup: files added while the app was closed are imported and tracks whose files are gone are removed (nothing is removed when a folder is missing or a drive is not plugged in)
 - Column header sorting (preferences persisted), right-click the header to hide columns, play count tracking (Most Played ranking view)
 - Recursive music library scanning with automatic metadata reading and cover art caching
 - Playback modes (loop/repeat-one/shuffle), instant search filtering, multi-select operations, context menu, drag-and-drop import (dropping onto an open playlist also adds the tracks to it)
