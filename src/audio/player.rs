@@ -10,6 +10,10 @@ use crate::error::AppError;
 
 pub type SharedPlayer = Arc<Mutex<AudioPlayer>>;
 
+/// How close to the end of the last queued track a seek is no longer passed
+/// to rodio (see `try_seek`). Well above the audio thread's polling interval.
+const END_GUARD_SECS: f64 = 0.1;
+
 pub struct AudioPlayer {
     /// `None` until an output device could be opened — see `without_device`.
     stream: Option<MixerDeviceSink>,
@@ -195,6 +199,15 @@ impl AudioPlayer {
             return Ok(());
         }
 
+        // rodio hands the seek to the audio thread and blocks until that
+        // thread answers. A source that ends first never answers: with
+        // nothing queued behind it the call would block for good, holding
+        // the player lock and freezing the app. In its last moments the
+        // track is as good as over, so the seek is dropped instead.
+        if self.ending_with_nothing_queued() {
+            return Ok(());
+        }
+
         // Try native seek first
         if let Some(ref sink) = self.sink
             && sink.try_seek(target).is_ok()
@@ -227,6 +240,15 @@ impl AudioPlayer {
         self.sink = Some(sink);
         self.forget_queued_next();
         seek_result.map_err(|e| AppError::Audio(format!("{path}: seek after reload failed: {e}")))
+    }
+
+    /// Whether the playing track is within `END_GUARD_SECS` of its end and
+    /// no track follows it in the sink.
+    fn ending_with_nothing_queued(&self) -> bool {
+        self.is_playing()
+            && !self.gapless_queued
+            && self.duration_secs > 0.0
+            && self.get_pos() >= self.duration_secs - END_GUARD_SECS
     }
 
     pub fn get_pos(&self) -> f64 {

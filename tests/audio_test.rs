@@ -951,3 +951,36 @@ fn test_resume_reports_when_there_is_nothing_to_resume() {
     assert!(!player.resume(), "the track played out");
     assert!(!player.is_playing());
 }
+
+/// Regression: rodio's seek blocks until the audio thread answers, and a
+/// source that ends first never does. Seeking again right after a seek to
+/// the end of the last track (nothing queued behind it) blocked forever
+/// with the player lock held — the whole app froze.
+#[test]
+#[cfg_attr(not(feature = "audio-tests"), ignore)]
+fn test_seek_while_last_track_is_ending_does_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = common::create_test_wav_with_samples(dir.path(), "ending.wav", 44100 / 2);
+    let path = wav.to_str().unwrap().to_string();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut player = AudioPlayer::new().expect("need audio device");
+        for _ in 0..5 {
+            player.load_and_play(&path, 0.5).unwrap();
+            let _ = player.try_seek(0.5);
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(250) {
+                let _ = player.try_seek(0.3);
+            }
+        }
+        let _ = done_tx.send(());
+    });
+
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_ok(),
+        "a seek never returned"
+    );
+}
