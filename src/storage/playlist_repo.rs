@@ -215,6 +215,16 @@ pub fn reorder_playlist(
         }
     }
 
+    // The order must name every track. One that leaves some out was built
+    // from a list that is out of date; rewriting the playlist from it would
+    // drop those tracks.
+    if !existing_set.is_empty() {
+        return Err(AppError::Generic(format!(
+            "The new order of playlist {playlist_id} leaves out {} of its tracks",
+            existing_set.len()
+        )));
+    }
+
     let tx = conn.unchecked_transaction()?;
 
     tx.execute(

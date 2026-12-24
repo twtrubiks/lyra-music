@@ -26,21 +26,31 @@ fn test_add_same_track_to_playlist_twice_is_idempotent() {
 // Edge cases: reorder with empty list
 // ============================================================
 
+/// Reordering must not double as removal: an order that leaves tracks out
+/// (an empty one included) comes from a list that is out of date — the page
+/// had not reloaded after tracks were added — and used to delete the tracks
+/// it did not mention, without an error.
 #[test]
-fn test_reorder_playlist_with_empty_list_clears_all() {
+fn test_reorder_playlist_with_missing_tracks_is_rejected() {
     let conn = common::create_test_db();
     let t1 = library_repo::insert_track(&conn, &common::create_test_track(1)).unwrap();
     let t2 = library_repo::insert_track(&conn, &common::create_test_track(2)).unwrap();
+    let t3 = library_repo::insert_track(&conn, &common::create_test_track(3)).unwrap();
 
-    let pl_id = playlist_repo::create_playlist(&conn, "Reorder Empty").unwrap();
-    playlist_repo::add_to_playlist(&conn, pl_id, t1).unwrap();
-    playlist_repo::add_to_playlist(&conn, pl_id, t2).unwrap();
+    let pl_id = playlist_repo::create_playlist(&conn, "Reorder Subset").unwrap();
+    for id in [t1, t2, t3] {
+        playlist_repo::add_to_playlist(&conn, pl_id, id).unwrap();
+    }
 
-    // Reorder with empty list → clears all tracks from playlist
-    playlist_repo::reorder_playlist(&conn, pl_id, &[]).unwrap();
+    assert!(playlist_repo::reorder_playlist(&conn, pl_id, &[t2, t1]).is_err());
+    assert!(playlist_repo::reorder_playlist(&conn, pl_id, &[]).is_err());
 
-    let tracks = playlist_repo::get_playlist_tracks(&conn, pl_id).unwrap();
-    assert!(tracks.is_empty());
+    let ids: Vec<i64> = playlist_repo::get_playlist_tracks(&conn, pl_id)
+        .unwrap()
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, vec![t1, t2, t3]);
 }
 
 // ============================================================
