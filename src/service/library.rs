@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
@@ -7,6 +8,7 @@ use crate::error::AppError;
 use crate::lock::LockRecover;
 use crate::metadata::reader;
 use crate::models::track::{FailedFile, ImportResult, Track};
+use crate::scanner::folder_scanner::{self, PathState};
 use crate::storage::library_repo;
 
 #[derive(Serialize)]
@@ -168,6 +170,113 @@ pub fn import_audio_files(
         tracks,
         failed_files,
     }
+}
+
+/// What `reconcile_folder` changed.
+#[derive(Debug, Default)]
+pub struct ReconcileResult {
+    /// Number of files imported.
+    pub added: usize,
+    /// Ids of the tracks whose rows were removed.
+    pub removed_ids: Vec<i64>,
+}
+
+/// Bring the library in line with what is in the library folder `folder`
+/// now. The watcher only sees changes made while the app runs; this catches
+/// up on the rest: files that appeared are imported, and rows whose file is
+/// gone are removed. Files already in the library are not parsed again.
+///
+/// Rows are removed only on proof. A folder that is missing, or holds no
+/// audio file at all, is taken for a drive that is not mounted (a mount
+/// point is an empty directory then) and nothing is removed; neither is a
+/// track whose file merely cannot be reached. A drive mounted on a
+/// directory inside the folder is not recognised: while it is not mounted
+/// its tracks are missing like any deleted file, and are removed. The one
+/// other removal is a
+/// track inside a trash directory, which a scan no longer lists.
+///
+/// File I/O runs without the DB lock, like `import_audio_files`.
+pub fn reconcile_folder(
+    db: &Arc<Mutex<Connection>>,
+    app_data_dir: &std::path::Path,
+    folder: &str,
+) -> ReconcileResult {
+    let on_disk = match folder_scanner::scan_folder(folder) {
+        Ok(files) => files,
+        Err(e) => {
+            log::info!("library folder not checked at startup: {e}");
+            return ReconcileResult::default();
+        }
+    };
+    let tracked = match library_repo::get_tracks_by_prefix(&db.lock_recover(), folder) {
+        Ok(tracked) => tracked,
+        Err(e) => {
+            log::warn!("failed to list the tracks under {folder}: {e}");
+            return ReconcileResult::default();
+        }
+    };
+
+    let known: HashSet<&str> = tracked.iter().map(|(_, path, _)| path.as_str()).collect();
+    let new_files: Vec<String> = on_disk
+        .iter()
+        .filter(|path| !known.contains(path.as_str()))
+        .cloned()
+        .collect();
+    let added = if new_files.is_empty() {
+        0
+    } else {
+        import_audio_files(db, app_data_dir, &new_files)
+            .tracks
+            .len()
+    };
+
+    let removed_ids = if on_disk.is_empty() {
+        if !tracked.is_empty() {
+            log::warn!(
+                "{folder} holds no audio files; its {} tracks are kept in case it is not mounted",
+                tracked.len()
+            );
+        }
+        Vec::new()
+    } else {
+        remove_vanished(db, folder, &tracked)
+    };
+
+    ReconcileResult { added, removed_ids }
+}
+
+/// Remove the rows among `tracked` whose file is gone for certain, or sits
+/// in a trash directory inside `folder`. Returns their ids.
+fn remove_vanished(
+    db: &Arc<Mutex<Connection>>,
+    folder: &str,
+    tracked: &[(i64, String, Option<String>)],
+) -> Vec<i64> {
+    let root = std::path::Path::new(folder);
+    let vanished: Vec<&(i64, String, Option<String>)> = tracked
+        .iter()
+        .filter(|(_, path, _)| {
+            let path = std::path::Path::new(path);
+            let in_trash = path
+                .strip_prefix(root)
+                .is_ok_and(folder_scanner::is_in_trash);
+            in_trash || folder_scanner::path_state(path) == PathState::Missing
+        })
+        .collect();
+    if vanished.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<i64> = vanished.iter().map(|(id, _, _)| *id).collect();
+    if let Err(e) = library_repo::delete_tracks(&db.lock_recover(), &ids) {
+        log::warn!("failed to remove the tracks missing from {folder}: {e}");
+        return Vec::new();
+    }
+    for (_, _, cover_path) in vanished {
+        if let Some(cover_path) = cover_path {
+            reader::remove_cover_art_file(cover_path);
+        }
+    }
+    ids
 }
 
 /// Move files to the OS trash and delete their rows. Short lock to fetch

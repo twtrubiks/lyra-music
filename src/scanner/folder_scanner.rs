@@ -14,6 +14,37 @@ pub fn is_supported_audio_file(file_path: &str) -> bool {
         .is_some_and(|ext| SUPPORTED_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
 }
 
+/// What is at a path right now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PathState {
+    File,
+    Dir,
+    /// Neither a file nor a directory (socket, device, ...).
+    Other,
+    Missing,
+    /// The path could not be examined (permission denied, I/O error). It may
+    /// well still be there, so it must never be treated as deleted.
+    Unreadable,
+}
+
+pub fn path_state(path: &Path) -> PathState {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => PathState::File,
+        Ok(meta) if meta.is_dir() => PathState::Dir,
+        Ok(_) => PathState::Other,
+        // NotADirectory: a parent was replaced by a file, so the path is gone.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            PathState::Missing
+        }
+        Err(_) => PathState::Unreadable,
+    }
+}
+
 /// Whether `path` is a trash directory or lies inside one. What is in the
 /// trash was deleted by the user: it is not part of the library, even when
 /// the trash sits inside a library folder — which it does when the folder

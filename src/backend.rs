@@ -24,7 +24,7 @@ use crate::models::watched_folder::WatchedFolder;
 use crate::scanner::folder_scanner;
 use crate::scanner::watcher::{FolderWatcher, PendingWatcherError};
 use crate::service::library::{
-    BatchTrashResult, import_audio_files, remove_tracks_batch, trash_tracks_batch,
+    BatchTrashResult, import_audio_files, reconcile_folder, remove_tracks_batch, trash_tracks_batch,
 };
 use crate::storage::{db, library_repo, playlist_repo};
 
@@ -55,6 +55,12 @@ impl Backend {
             AudioPlayer::without_device()
         });
         let player = SharedPlayer::new(Mutex::new(player));
+
+        spawn_library_reconcile(
+            Arc::<Mutex<Connection>>::clone(&db),
+            data_dir.to_path_buf(),
+            Arc::clone(&sink),
+        );
 
         let shutdown = Arc::new(AtomicBool::new(false));
         spawn_player_polling(
@@ -411,6 +417,36 @@ fn init_watcher(
     }
 
     Some(watcher)
+}
+
+/// Catch up, in the background, on what changed in the library folders
+/// while the app was not running (see `reconcile_folder`). The watcher is
+/// already running by now, so nothing falls between the two.
+fn spawn_library_reconcile(db: Arc<Mutex<Connection>>, data_dir: PathBuf, sink: EventSink) {
+    std::thread::spawn(move || {
+        let folders = match library_repo::get_all_scan_folders(&db.lock_recover()) {
+            Ok(folders) => folders,
+            Err(e) => {
+                log::error!("failed to load scan folders for the startup check: {e}");
+                return;
+            }
+        };
+        for folder in folders {
+            let result = reconcile_folder(&db, &data_dir, &folder);
+            if result.added == 0 && result.removed_ids.is_empty() {
+                continue;
+            }
+            log::info!(
+                "startup check of {folder}: {} added, {} removed",
+                result.added,
+                result.removed_ids.len()
+            );
+            sink(BackendEvent::LibraryChanged);
+            if !result.removed_ids.is_empty() {
+                sink(BackendEvent::TracksRemoved(result.removed_ids));
+            }
+        }
+    });
 }
 
 fn spawn_player_polling(

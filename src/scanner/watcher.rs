@@ -12,7 +12,7 @@ use crate::error::AppError;
 use crate::events::{BackendEvent, EventSink};
 use crate::lock::LockRecover;
 use crate::metadata::reader;
-use crate::scanner::folder_scanner;
+use crate::scanner::folder_scanner::{self, PathState, path_state};
 use crate::service::library::import_audio_files;
 use crate::storage::library_repo;
 
@@ -241,37 +241,6 @@ enum PathAction {
     Ignore,
     /// The path could not be examined; nothing is known about it.
     Unreadable,
-}
-
-/// What is at a path right now.
-#[derive(Debug, PartialEq, Eq)]
-enum PathState {
-    File,
-    Dir,
-    /// Neither a file nor a directory (socket, device, ...).
-    Other,
-    Missing,
-    /// The path could not be examined (permission denied, I/O error). It may
-    /// well still be there, so it must never be treated as deleted.
-    Unreadable,
-}
-
-fn path_state(path: &Path) -> PathState {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => PathState::File,
-        Ok(meta) if meta.is_dir() => PathState::Dir,
-        Ok(_) => PathState::Other,
-        // NotADirectory: a parent was replaced by a file, so the path is gone.
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            PathState::Missing
-        }
-        Err(_) => PathState::Unreadable,
-    }
 }
 
 /// Decide what to do with one event path. Events are debounced for two

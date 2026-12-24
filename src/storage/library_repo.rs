@@ -408,3 +408,20 @@ pub fn delete_tracks_by_prefix(
     let rows = stmt.query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
+
+/// Id, path and cached cover path of every track under the directory `dir`
+/// (at any depth). The match is literal, like `update_track_paths_by_prefix`.
+pub fn get_tracks_by_prefix(
+    conn: &Connection,
+    dir: &str,
+) -> Result<Vec<(i64, String, Option<String>)>, AppError> {
+    let prefix = format!("{dir}{}", std::path::MAIN_SEPARATOR_STR);
+    let mut stmt = conn.prepare(
+        "SELECT id, file_path, cover_art_path FROM tracks
+         WHERE substr(file_path, 1, length(?1)) = ?1",
+    )?;
+    let rows = stmt.query_map(params![prefix], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
